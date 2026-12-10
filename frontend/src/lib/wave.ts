@@ -212,6 +212,49 @@ export function columnsFromAudio(channels: ArrayLike<number>[], columns: number)
   return shape(raw)
 }
 
+/** The backend's waveform file (library.wave_columns): six rows of float32, measured like columnsFromAudio. */
+export interface WaveformData {
+  peakUp: Float32Array
+  peakDown: Float32Array
+  hairUp: Float32Array
+  hairDown: Float32Array
+  level: Float32Array
+  fine: Float32Array
+}
+
+export function parseWaveform(buffer: ArrayBuffer): WaveformData {
+  const all = new Float32Array(buffer)
+  const n = all.length / 6
+  const row = (i: number) => all.subarray(i * n, (i + 1) * n)
+  return { peakUp: row(0), peakDown: row(1), hairUp: row(2), hairDown: row(3), level: row(4), fine: row(5) }
+}
+
+/** Columns from the backend's measurements, merged into `columns`: peaks keep the highest, levels combine
+ *  as power, and the short windows come from the sub-column they would have been measured in. */
+export function columnsFromWaveform(data: WaveformData, columns: number): WaveColumns {
+  const n = data.level.length
+  const raw = rawColumns(n ? columns : 0)
+  for (let x = 0; x < raw.level.length; x++) {
+    const a = Math.floor((x * n) / columns)
+    const b = Math.min(n, Math.max(a + 1, Math.floor(((x + 1) * n) / columns)))
+    let up = 0
+    let down = 0
+    let power = 0
+    for (let i = a; i < b; i++) {
+      up = Math.max(up, data.peakUp[i])
+      down = Math.max(down, data.peakDown[i])
+      power += data.level[i] * data.level[i]
+    }
+    raw.peakUp[x] = up
+    raw.peakDown[x] = down
+    raw.level[x] = Math.sqrt(power / (b - a))
+    raw.hairUp[x] = data.hairUp[a]
+    raw.hairDown[x] = data.hairDown[a + ((b - a) >> 1)]
+    raw.fine[x] = data.fine[a]
+  }
+  return shape(raw)
+}
+
 // Stable pseudo-random 0..1 per column, for cards: the sidecar only stores a coarse peak envelope.
 function jitter(i: number): number {
   const v = Math.sin(i * 12.9898) * 43758.5453

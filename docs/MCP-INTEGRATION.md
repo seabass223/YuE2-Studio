@@ -195,6 +195,7 @@ below the table):
 | `temperature` | number \| null | null (1.0) | 0.05–2.0. Sampling temperature. |
 | `cfg_scale` | number \| null | null (model default) | 0–5. Style adherence. Values above 1 cost a second branch. |
 | `vocal_check` | boolean | `true` | Instrumentals only. YuE2 sometimes sings over an instrumental anyway. The check listens for singing and re-renders from the first section that has it, up to 2 more times. Each retry costs roughly one more render of the rest of the song. |
+| `folder` | string \| null | null | The library folder to file the song in: the name of the project you're working on (its repository or folder name is fine), or `Project/Subfolder`. See 4.1.1b. |
 
 **Validation.** These failures return `isError: true` with error code `invalid_input`:
 
@@ -241,6 +242,26 @@ over the same i–VI–VII chords, whatever the style says, so set a key to vary
 - The result's `data.track.params.key` echoes the key used (null for auto), and so does
   `params.timeline.key` for timelines.
 
+#### 4.1.1b `folder`: filing songs with a project's music
+
+The user's YuE2 library has folders, and an agent working on a project should file the songs it makes
+in that project's folder: pass the project's name as `folder`.
+
+- **Matched loosely** to the user's existing folders: case, spaces, dashes, underscores and camelCase
+  don't matter, small typos are tolerated, and extra words around the folder's own are fine. A repo
+  named `christmas-defender-bot` finds the folder `Christmas Defender`; `ChristmasDefender` and
+  `christmas_defender` do too. Numbers must agree: `Game 2` never lands in `Game 3`.
+- `Project/Subfolder` looks for `Project` anywhere in the library and `Subfolder` inside it.
+- A new folder is made when nothing fits. It's made when the song is saved, and the name is matched
+  again then, so a folder renamed while the song waited in the queue still gets it.
+- **Without `folder`**, a client that shares its workspace folders (MCP roots, deprecated as of
+  2026-07-28 but still sent by 2025-era clients) gets the folder of its first workspace: an existing
+  folder that fits, or a new one named after it (`space-shooter` makes `Space Shooter`). Claude Code
+  doesn't share its folders, but its model passes `folder` from the description above. With neither,
+  the song goes in no folder.
+- The handle and the result say where it goes: `structuredContent.folder` (and `newFolder: true` for a
+  new one) on the handle, `data.track.folder` on the result, and a sentence in the text of both.
+
 #### 4.1.2 Results
 
 **Accepted.** You get a JobHandle:
@@ -248,7 +269,8 @@ over the same i–VI–VII chords, whatever the style says, so set a key to vary
 ```json
 { "content": [{ "type": "text", "text": "Started generating an instrumental (…). Job id: song_cadc977584e14a9d. …" }],
   "structuredContent": { "jobId": "song_cadc977584e14a9d", "state": "working", "pollIntervalMs": 1000, "ttlMs": 3600000,
-    "createdAt": "2026-10-18T17:09:13.402Z", "statusTool": "job_status", "resultTool": "job_result", "cancelTool": "job_cancel" } }
+    "createdAt": "2026-10-18T17:09:13.402Z", "statusTool": "job_status", "resultTool": "job_result", "cancelTool": "job_cancel",
+    "folder": "Christmas Defender" } }
 ```
 
 **Input needed.** This happens only if you declared MCP Apps and `style` or `lyrics` was missing:
@@ -386,8 +408,8 @@ URLs, so `media-src data:` must be allowed. The MCP Apps default policy allows i
 - **Duration.** Expect about **1–2× the song length** on the user's RTX 3060: a 20 s instrumental
   took about 35 s, a 60 s one about 66 s. A cold start adds model loading (tens of seconds). The
   first-ever run downloads ~7.8 GB.
-- **One song at a time.** MCP jobs queue first-in first-out, behind each other and behind any song
-  the user starts in the studio window (`phase: "queued"`). The server never returns `busy`.
+- **One song at a time.** MCP jobs join the studio's queue, first-in first-out with each other and with
+  the songs the user queues in the studio window (`phase: "queued"`). The server never returns `busy`.
 - **Lifetimes:**
   - A job handle is valid for `ttlMs` = 1 hour after the job finishes; after that, `not_found`.
   - Songs persist on disk, and their resource URIs stay valid until the user deletes the song in the

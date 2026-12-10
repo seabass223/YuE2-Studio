@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch"
 import { KeySelect } from "@/components/key-select"
 import { DEFAULT_TIMELINE, TimelineEditor } from "@/components/timeline-editor"
-import { api, formatTime, KEY_HINT, type Cot, type GenerateParams, type Job } from "@/lib/api"
+import { api, DRAFT_STEPS, formatTime, KEY_HINT, type Cot, type GenerateParams, type Job } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
 export const DEFAULT_PARAMS: GenerateParams = {
@@ -31,6 +31,7 @@ export const DEFAULT_PARAMS: GenerateParams = {
   ode_steps: 32,
   abc: "",
   vocal_check: true,
+  draft: false,
 }
 
 const LYRICS_PLACEHOLDER = `[Intro]
@@ -50,6 +51,7 @@ export function GenerateForm({
   params,
   onChange,
   job,
+  importWaiting,
   audioImport,
   onGenerate,
   action,
@@ -58,6 +60,8 @@ export function GenerateForm({
   onChange: (p: GenerateParams) => void
   /** The backend's current job: a running transcription shows its progress by the score. */
   job: Job | null
+  /** An Import from audio is waiting in the queue (it runs right after the current song). */
+  importWaiting: { id: string } | null
   /** SheetSage2 is installed. */
   audioImport: boolean
   onGenerate: () => void
@@ -75,8 +79,8 @@ export function GenerateForm({
     : params.cot === "off"
       ? "The key is set on the planned score, and planning is off."
       : null
-  const busy = job?.state === "queued" || job?.state === "running"
-  const transcribing = busy && job?.kind === "transcribe"
+  const transcribing = job?.state === "running" && job.kind === "transcribe"
+  const importing = transcribing || importWaiting !== null
 
   // App fills in the score when the job finishes.
   const importAudio = async (file: File) => {
@@ -114,12 +118,23 @@ export function GenerateForm({
             </button>
           ))}
         </div>
-        {params.instrumental && (
-          <div className="flex items-center gap-2" title="YuE2 sometimes sings anyway. Listen for it and re-render the part that has singing (up to 2 times).">
-            <Label htmlFor="vocal-check">Fix stray vocals</Label>
-            <Switch id="vocal-check" checked={params.vocal_check} onCheckedChange={(on) => set("vocal_check", on)} />
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+          {params.instrumental && (
+            <div className="flex items-center gap-2" title="YuE2 sometimes sings anyway. Listen for it and re-render the part that has singing (up to 2 times).">
+              <Label htmlFor="vocal-check">Fix stray vocals</Label>
+              <Switch id="vocal-check" checked={params.vocal_check} onCheckedChange={(on) => set("vocal_check", on)} />
+            </div>
+          )}
+          <div
+            className="flex items-center gap-2"
+            title={`Render with ${DRAFT_STEPS} flow steps instead of ${params.ode_steps}: about a quarter faster for a 1-3 minute song. The melody and arrangement are final; only fine acoustic detail can differ. Audition takes as drafts, then render the keeper at full quality from the Library (about half a song's time).`}
+          >
+            <Label htmlFor="draft" className={cn(params.draft && "text-warning")}>
+              Draft
+            </Label>
+            <Switch id="draft" checked={params.draft} onCheckedChange={(on) => set("draft", on)} />
           </div>
-        )}
+        </div>
       </div>
 
       <div className="flex gap-4 max-md:flex-col">
@@ -286,13 +301,13 @@ export function GenerateForm({
               <Button
                 variant="outline"
                 size="sm"
-                disabled={!audioImport || busy || uploading}
+                disabled={!audioImport || importing || uploading}
                 title={
                   !audioImport
                     ? "Run Install.cmd again to add Import from audio (SheetSage2)."
-                    : busy && !transcribing
-                      ? "Wait for the song to finish."
-                      : "Transcribe a recording's melody into the score, for a cover in a new style."
+                    : importing
+                      ? "An import is already on its way."
+                      : "Transcribe a recording's melody into the score, for a cover in a new style. It runs next, after any song that's generating."
                 }
                 onClick={() => fileInput.current?.click()}
               >
@@ -310,12 +325,21 @@ export function GenerateForm({
                 }}
               />
             </div>
+            {importWaiting && !transcribing && (
+              <div className="panel-inset flex items-center gap-3 p-3 text-sm text-muted-foreground">
+                <Loader2Icon className="size-3.5 animate-spin" />
+                <span className="flex-1">Import from audio starts when the current song finishes.</span>
+                <Button variant="ghost" size="sm" onClick={() => api.cancel(importWaiting.id)}>
+                  Cancel
+                </Button>
+              </div>
+            )}
             {transcribing && job && (
               <div className="panel-inset flex items-start gap-3 p-3">
                 <div className="min-w-0 flex-1">
                   <JobProgress job={job} />
                 </div>
-                <Button variant="ghost" size="sm" onClick={() => api.cancel()}>
+                <Button variant="ghost" size="sm" onClick={() => api.cancel(job.id)}>
                   Cancel
                 </Button>
               </div>

@@ -1,9 +1,18 @@
-import { FolderOpenIcon } from "lucide-react"
+import { BellIcon, BellOffIcon, FolderOpenIcon } from "lucide-react"
 
 import { SparkIcon, Wordmark } from "@/components/logo"
 import { Progress } from "@/components/ui/progress"
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { jobPercent } from "@/components/job-progress"
-import { formatTime, type Snapshot, type Track } from "@/lib/api"
+import { formatLeft, formatTime, type Snapshot, type Track } from "@/lib/api"
+import { chime, notificationPermission, useNotifySettings } from "@/lib/notify"
 import { cn } from "@/lib/utils"
 
 export type View = "generate" | "library"
@@ -20,7 +29,50 @@ export function TitleBar({ snapshot, connected }: { snapshot: Snapshot | null; c
     <header className="flex h-[68px] shrink-0 items-center gap-5 border-b border-black/70 bg-linear-to-b from-[#1c2023] to-[#1d2226] pr-3 pl-6 shadow-[inset_0_1px_0_rgb(83_97_106/0.55)]">
       <Wordmark />
       <EnginePill snapshot={snapshot} connected={connected} />
+      <NotifyMenu />
     </header>
+  )
+}
+
+/** How a finished song is announced when the studio isn't the window in front. */
+function NotifyMenu() {
+  const [settings, update] = useNotifySettings()
+  const permission = notificationPermission()
+  const on = settings.desktop || settings.chime
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button className="key key-well flex size-11 shrink-0 items-center justify-center" aria-label="When a song is ready" title="When a song is ready">
+          {on ? <BellIcon className="size-5" /> : <BellOffIcon className="size-5" />}
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-72">
+        <DropdownMenuLabel>When a song is ready and the studio is in the background</DropdownMenuLabel>
+        <DropdownMenuCheckboxItem checked={settings.desktop} onCheckedChange={(desktop) => update({ desktop })} onSelect={(e) => e.preventDefault()}>
+          Show a notification
+        </DropdownMenuCheckboxItem>
+        <DropdownMenuCheckboxItem
+          checked={settings.chime}
+          onCheckedChange={(on) => {
+            update({ chime: on })
+            if (on) chime()
+          }}
+          onSelect={(e) => e.preventDefault()}
+        >
+          Play a chime
+        </DropdownMenuCheckboxItem>
+        {settings.desktop && permission === "denied" && (
+          <>
+            <DropdownMenuSeparator />
+            <p className="px-1.5 py-1 text-xs leading-relaxed text-warning">
+              Notifications are blocked for this window. Allow them in the site settings (the icon left of the address, or edge://settings/content/notifications).
+            </p>
+          </>
+        )}
+        <DropdownMenuSeparator />
+        <p className="px-1.5 py-1 text-xs leading-relaxed text-muted-foreground">The window title also shows the progress, and a ✓ when a song is ready.</p>
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }
 
@@ -75,10 +127,12 @@ export function Sidebar({ view, onChange }: { view: View; onChange: (view: View)
   )
 }
 
-export function StatusBar({ snapshot, connected, current }: { snapshot: Snapshot | null; connected: boolean; current: Track | null }) {
+export function StatusBar({ snapshot, connected, current, onShowQueue }: { snapshot: Snapshot | null; connected: boolean; current: Track | null; onShowQueue: () => void }) {
   const job = snapshot?.job
-  const running = job?.state === "running" || job?.state === "queued"
+  const running = job?.state === "running"
   const percent = job && running ? jobPercent(job) : null
+  const waiting = snapshot?.queue.length ?? 0
+  const left = running ? formatLeft(job.eta, job.eta_upper) : null
   const state = !connected
     ? "Offline"
     : !snapshot
@@ -95,11 +149,17 @@ export function StatusBar({ snapshot, connected, current }: { snapshot: Snapshot
         <span className="text-primary">FLAC</span>
       </div>
       <div className="flex-1" />
+      {left && <span className="text-muted-foreground tabular-nums">{left}</span>}
       {running && <Progress value={percent ?? 0} className={cn("h-1.5 w-40", percent === null && "animate-pulse")} />}
       <span className="flex items-center gap-2">
         <span className={cn("size-2 rounded-full", !connected || snapshot?.status === "error" ? "bg-destructive" : running || snapshot?.status !== "ready" ? "animate-pulse bg-warning" : "bg-success")} />
         {state}
       </span>
+      {waiting > 0 && (
+        <button className="text-primary hover:underline" onClick={onShowQueue} title="Show the queue">
+          {waiting} queued
+        </button>
+      )}
       <span className="h-4 w-px bg-border" />
       <span className="text-muted-foreground">
         Generated in: <span className="text-foreground">{current ? formatTime(current.seconds_taken) : "–"}</span>

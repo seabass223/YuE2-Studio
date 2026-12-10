@@ -4,8 +4,8 @@ Spec: specs/mcp-micro-ui-jobs/README.md. `generate_song` starts a job and return
 once; the micro UI (ui://yue2/song.html) or a headless client follows it with job_status,
 job_result and job_cancel. Finished songs are readable as yue2://tracks/{id}/... resources.
 
-Jobs queue here rather than in the engine: a dispatcher hands the next one to the engine
-whenever the model is ready and no song (including one started from the studio page) is running.
+Songs requested here join the engine's queue, which the studio page's songs share, in the order
+they were asked for.
 """
 from __future__ import annotations
 
@@ -15,9 +15,11 @@ import hashlib
 import threading
 import time
 import uuid
+import warnings
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal
+from urllib.parse import unquote, urlsplit
 
 import anyio
 from mcp.server.apps import Apps, client_supports_apps
@@ -25,10 +27,12 @@ from mcp.server.extension import Extension, ToolBinding
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.context import Context
 from mcp.server.mcpserver.resources.base import Resource
+from mcp.shared.exceptions import MCPDeprecationWarning
 from mcp_types import AudioContent, CallToolResult, ResourceLink, TextContent
 from pydantic import Field
 
-from engine import ROOT, Engine, Job, ensure_mp3, normalize_params
+import library
+from engine import ROOT, Engine, Job, ensure_mp3
 
 PROFILE = "dev.micro-ui/jobs"
 PROFILE_VERSION = "0.1.0"
@@ -49,6 +53,10 @@ SPANS = {"Planning score": (0.0, 0.15), "Generating song": (0.15, 0.85), "Synthe
          "Decoding audio": (0.95, 0.99), "Saving": (0.99, 1.0)}
 FILES = [("audio.mp3", "audio/mpeg", "primary"), ("audio.flac", "audio/flac", "alternate"),
          ("score.abc", "text/plain", "auxiliary")]
+ROOTS_TIMEOUT = 3  # seconds a client gets to say which folders it works in
+# Workspace folders that are places to keep projects, not a project to file songs under.
+NOT_PROJECTS = {"", "desktop", "documents", "downloads", "users", "home", "repos", "repo", "src", "source", "code",
+                "projects", "dev", "work", "temp", "tmp", "windows", "system32"}
 
 FALLBACK_HTML = """<!doctype html><meta charset="utf-8"><body style="font:14px system-ui;padding:16px">
 YuE2 Studio's micro UI is not built yet. Run <code>npm run build</code> in <code>frontend/</code>.
@@ -72,12 +80,9 @@ def _error(code: str, message: str, **extra) -> CallToolResult:
 @dataclasses.dataclass
 class McpJob:
     id: str
-    raw: dict
+    job: Job  # the engine's job, queued until it runs
     summary: dict
     created: float = dataclasses.field(default_factory=time.time)
-    job: Job | None = None  # set once the engine accepts it
-    cancelled: bool = False
-    error: str | None = None  # failure before the engine took it
     progress: float = 0.0  # high-water mark, so progress never goes backwards
     finished: float | None = None
 
@@ -87,18 +92,18 @@ class Jobs:
         self.engine = engine
         self.items: dict[str, McpJob] = {}
         self.lock = threading.Lock()
-        self.wake = threading.Event()
-        threading.Thread(target=self._dispatch, name="mcp-jobs", daemon=True).start()
 
-    def add(self, raw: dict) -> McpJob:
-        params = normalize_params(raw)  # raises ValueError for bad input before anything is queued
+    def add(self, raw: dict, folder_name: str | None = None) -> McpJob:
+        """Queues the song, to be filed in the library folder `folder_name` means (matched loosely when
+        the song is saved). Raises ValueError for bad input, RuntimeError when YuE2 failed to load."""
+        queued = self.engine.enqueue(raw, source="mcp", folder_name=folder_name)[0]
+        params = queued.params
         summary = {"style": params["style"], "instrumental": params["instrumental"],
                    "max_seconds": params["max_seconds"]}
-        job = McpJob(id=f"song_{uuid.uuid4().hex[:16]}", raw=raw, summary=summary)
+        job = McpJob(id=f"song_{uuid.uuid4().hex[:16]}", job=queued, summary=summary)
         with self.lock:
             self._expire()
             self.items[job.id] = job
-        self.wake.set()
         return job
 
     def get(self, job_id: str) -> McpJob | None:
@@ -108,9 +113,7 @@ class Jobs:
         return any(self.state(j) == "working" for j in list(self.items.values()))
 
     def cancel(self, job: McpJob):
-        job.cancelled = True
-        if job.job is not None and self.engine.job is job.job:
-            self.engine.cancel()
+        self.engine.cancel(job.job.id)
 
     def _expire(self):
         cutoff = time.time() - TTL_MS / 1000
@@ -118,60 +121,35 @@ class Jobs:
             if job.finished and job.finished < cutoff:
                 del self.items[key]
 
-    def _dispatch(self):
-        while True:
-            self.wake.wait(0.5)
-            self.wake.clear()
-            pending = sorted((j for j in list(self.items.values()) if j.job is None and not j.cancelled
-                              and not j.error), key=lambda j: j.created)
-            if not pending:
-                continue
-            if self.engine.status == "error":
-                for job in pending:
-                    job.error = f"Model failed to load: {self.engine.status_detail}"
-                continue
-            if self.engine.status != "ready" or self.engine.busy():
-                continue
-            job = pending[0]
-            try:
-                job.job = self.engine.start_job(job.raw, source="mcp")
-            except RuntimeError:  # the studio page started a song in between; try again shortly
-                continue
-            except ValueError as exc:
-                job.error = str(exc)
-
     # Status ----------------------------------------------------------------
     def state(self, job: McpJob) -> str:
-        if job.job is not None:
-            return STATES[job.job.state]
-        if job.error:
-            return "failed"
-        return "cancelled" if job.cancelled else "working"
+        return STATES[job.job.state]
 
     def status(self, job: McpJob) -> dict:
         now = time.time()
         state = self.state(job)
         out: dict[str, Any] = {"jobId": job.id, "state": state, "pollIntervalMs": POLL_MS,
                                "elapsedMs": int(((job.finished or now) - job.created) * 1000), "updatedAt": _iso(now)}
-        if job.job is None:
-            if state == "working":
-                waiting = self.engine.status != "ready"
-                out |= {"phase": "loading" if waiting else "queued", "progress": 0.0,
-                        "message": (self.engine.status_detail or "Loading model") if waiting
-                        else "Waiting for the current song to finish"}
-            else:
-                out |= {"phase": state, "progress": None,
-                        "message": job.error or "Cancelled before it started"}
+        view = job.job.view(self.engine.estimator)
+        for key in ("track", "kind", "result", "target"):  # the studio's Import from audio and drafts
+            view.pop(key, None)
+        if view["state"] == "queued":
+            loading = self.engine.status != "ready"
+            ahead = self.engine.position(job.job)
+            # No job data yet: the micro UI shows this message until the song starts.
+            out |= {"phase": "loading" if loading else "queued", "progress": 0.0,
+                    "message": (self.engine.status_detail or "Loading model") if loading
+                    else "Waiting for the current song to finish" if ahead <= 1
+                    else f"Waiting for {ahead} songs ahead of it"}
         else:
-            view = job.job.view()
-            for key in ("track", "kind", "result"):  # kind/result are the studio's Import from audio
-                view.pop(key, None)
             job.progress = max(job.progress, self._progress(view))
             out |= {"phase": PHASES.get(view["stage"], view["stage"].lower().replace(" ", "-")),
                     "progress": 1.0 if state == "completed" else round(min(job.progress, 0.99), 3),
                     "message": self._message(view), "data": {"job": view, "request": job.summary}}
             if state == "failed":
                 out["message"] = view["error"] or "Generation failed"
+            elif state == "cancelled" and not job.job.started:
+                out["message"] = "Cancelled before it started"
         if state == "failed":
             out["error"] = {"code": "failed", "message": out["message"]}
         if state != "working" and job.finished is None:
@@ -248,6 +226,39 @@ def _sha256(path: Path) -> str:
     return _hashes[key]
 
 
+async def workspace_names(ctx: Context) -> list[str]:
+    """The names of the folders the client works in, when it shares them (MCP roots): how a client
+    says which project it's in. Roots are deprecated as of the 2026-07-28 protocol but still what
+    clients send; on a connection with no way to ask, or when the client doesn't answer, there are none."""
+    capabilities = ctx.client_capabilities
+    if capabilities is None or capabilities.roots is None:
+        return []
+    try:
+        with anyio.fail_after(ROOTS_TIMEOUT), warnings.catch_warnings():
+            warnings.simplefilter("ignore", MCPDeprecationWarning)
+            result = await ctx.session.list_roots()
+    except Exception:  # no back-channel, no answer, or an error: file the song without a project
+        return []
+    home = str(Path.home()).replace("\\", "/").lower()
+    names = []
+    for root in result.roots:
+        path = unquote(urlsplit(str(root.uri)).path).lstrip("/")  # file:///c%3A/repos/x -> c:/repos/x
+        name = PurePosixPath(path).name or (root.name or "")
+        if path.rstrip("/").lower() != home and name.lower() not in NOT_PROJECTS and not name.endswith(":"):
+            names.append(name)
+    return names
+
+
+def project_folder(engine: Engine, names: list[str]) -> str | None:
+    """The folder a project's songs go in: the first workspace whose name fits an existing library
+    folder, else a new folder named after the first one ('christmas-defender-bot' -> Christmas
+    Defender Bot)."""
+    for name in names:
+        if engine.library.find_folder(name)[1]:
+            return name
+    return library.project_folder_name(names[0]) if names else None
+
+
 def build(engine: Engine, *, base_url: str) -> tuple[MCPServer, Jobs]:
     jobs = Jobs(engine)
     apps = Apps()
@@ -287,7 +298,9 @@ def build(engine: Engine, *, base_url: str) -> tuple[MCPServer, Jobs]:
             "Generate a full song (vocal or instrumental) with YuE2 on the local GPU. Returns a job handle "
             "immediately; generation takes roughly 1-2x the song length. Follow it with job_status (pass "
             "waitMs to long-poll) and fetch the audio with job_result once state is 'completed'. In hosts "
-            "with MCP Apps the song's progress and player appear inline, so there is no need to poll."),
+            "with MCP Apps the song's progress and player appear inline, so there is no need to poll. "
+            "Songs are kept in the user's YuE2 library; pass folder (the name of the project you're "
+            "working on) to file them with that project's music."),
     )
     async def generate_song(
         ctx: Context,
@@ -319,11 +332,19 @@ def build(engine: Engine, *, base_url: str) -> tuple[MCPServer, Jobs]:
         vocal_check: Annotated[bool, Field(description=(
             "Instrumental only. Listen for stray singing and re-render the part that has it, up to 2 "
             "more times."))] = True,
+        folder: Annotated[str | None, Field(description=(
+            "Library folder to file the song in: the name of the project you're working on (its repository "
+            "or folder name is fine), or 'Project/Subfolder' for a folder inside it. It's matched loosely to "
+            "the user's existing folders: case, spaces, dashes, camelCase, small typos and extra words don't "
+            "matter, so a repo named star-runner-game finds a folder called 'Star Runner'. A new folder is "
+            "made when none fits. Omit it to use the project folder your client shares with the server (MCP "
+            "roots), if any; otherwise the song goes in no folder."))] = None,
     ) -> CallToolResult:
         raw = {"style": style or "", "lyrics": lyrics or "", "instrumental": instrumental, "max_seconds": max_seconds,
                "seed": seed, "cot": cot, "key": key, "timeline": timeline, "temperature": temperature,
-               "cfg_scale": cfg_scale,
-               "vocal_check": vocal_check}
+               "cfg_scale": cfg_scale, "vocal_check": vocal_check}
+        if folder:
+            raw["folder"] = folder  # the song form keeps it if it has to ask for missing input
         missing = [name for name, value in (("style", style), ("lyrics", instrumental or lyrics)) if not
                    (value.strip() if isinstance(value, str) else value)]
         if missing and client_supports_apps(ctx):
@@ -334,16 +355,30 @@ def build(engine: Engine, *, base_url: str) -> tuple[MCPServer, Jobs]:
                     "It starts generating when they press Generate."))],
                 structured_content={"state": "input_required", "missing": missing, "draft": draft,
                                     "pollIntervalMs": POLL_MS, "ttlMs": TTL_MS, **TOOLS})
+        workspaces = [] if (folder or "").strip() else await workspace_names(ctx)
+        folder_name = (folder or "").strip() or project_folder(engine, workspaces)
         try:
-            job = jobs.add(raw)
+            job = jobs.add(raw, folder_name=folder_name)
         except ValueError as exc:
             return _error("invalid_input", str(exc))
+        except RuntimeError as exc:  # YuE2 failed to load
+            return _error("unavailable", str(exc))
+        place, existing = engine.library.find_folder(folder_name) if folder_name else ("", True)
+        if place:
+            filing = f"It will be filed in the library folder '{place}'" + ("" if existing else " (a new folder)") + ". "
+        else:
+            filing = "It will be filed in no folder (pass folder to file it with a project's music). "
+        how = f"asked for {folder.strip()!r}" if (folder or "").strip() else \
+            f"from the client's workspace {workspaces}" if workspaces else "none given"
+        print(f"MCP song {job.id}: folder {place or '(none)'} ({how})", flush=True)
         kind = "instrumental" if instrumental else "song"
         text = (f"Started generating a {kind} ({job.summary['style']}, up to {_clock(job.summary['max_seconds'])}). "
-                f"Job id: {job.id}. It usually takes 1-2x the song length. Call job_status with "
+                f"{filing}Job id: {job.id}. It usually takes 1-2x the song length. Call job_status with "
                 f"{{\"jobId\": \"{job.id}\", \"waitMs\": 25000}} to wait for progress, then job_result when "
                 "state is 'completed'.")
-        return CallToolResult(content=[TextContent(text=text)], structured_content=handle(job))
+        # Some hosts show their model only the structured result, so the filing is there too.
+        filed = {"folder": place or None, **({"newFolder": True} if place and not existing else {})}
+        return CallToolResult(content=[TextContent(text=text)], structured_content={**handle(job), **filed})
 
     async def job_status(
         ctx: Context,
@@ -387,7 +422,8 @@ def build(engine: Engine, *, base_url: str) -> tuple[MCPServer, Jobs]:
         track = found.job.track
         items = await anyio.to_thread.run_sync(artifacts, track)
         content: list = [TextContent(text=(
-            f"Song ready: {track['params']['style']} ({_clock(track['duration'])}, seed {track['params']['seed']}). "
+            f"Song ready: {track['params']['style']} ({_clock(track['duration'])}, seed {track['params']['seed']}"
+            f"{', in the library folder ' + repr(track['folder']) if track.get('folder') else ''}). "
             f"Audio: {items[0]['uri']}"))]
         content += [ResourceLink(uri=a["uri"], name=a["name"], mime_type=a["mimeType"], size=a["size"],
                                  description=f"{a['role']} artifact") for a in items]

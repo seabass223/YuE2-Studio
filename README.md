@@ -22,18 +22,39 @@ To pin it, open Start, find **YuE2 Studio**, right-click it, and choose **Pin to
 
 ## Running
 
-Launch **YuE2 Studio** from the Start menu. `YuE2 Studio.exe` runs `scripts\launch.pyw`. That starts the backend on `127.0.0.1:7862` with no console window, then opens the app in a chromeless Edge or Chrome window. Closing the window stops the backend after about 20 seconds. If no window ever connects, it stops after 3 minutes. MCP clients keep it running too (see below). Logs go to `logs\backend.log`.
+Launch **YuE2 Studio** from the Start menu. `YuE2 Studio.exe` runs `scripts\launch.pyw`. That starts the backend on `127.0.0.1:7862` with no console window, then opens the app in a chromeless Edge or Chrome window. Closing the window doesn't stop the backend straight away: it waits 10 minutes, so reopening the studio is instant instead of loading the model again (about 20 s, more from a cold disk). Meanwhile the model holds about 8 GB of system RAM; set `YUE2_IDLE_SECONDS` to change the wait. Songs still in the queue keep generating with the window closed, and the 10 minutes count from when the last one finishes. If no window ever connects, the backend stops after 3 minutes. MCP clients keep it running too (see below). Logs go to `logs\backend.log`.
 
-Songs are saved to `outputs\<timestamp>-<id>\`. Each folder has `audio.flac` (48 kHz stereo), `score.abc` (the generated melody and chord plan), and the full YuE2 artifact set.
+Songs are saved in `outputs\`, the library, each in its own folder `<timestamp>-<id>\` (inside one of your [library folders](#library) if you put it there). Each song folder has `audio.flac` (48 kHz stereo), `score.abc` (the generated melody and chord plan), `meta.json` (the settings, plus the song's name, star and tags), the waveform data the studio draws (`peaks.json`, `waveform.f32`), and the full YuE2 artifact set.
 
 ## The studio
 
 - **Player.** It stays above both views, so a song keeps playing while you work. Click or drag the waveform to seek. Space plays and pauses, and the meter on the right shows the left and right levels.
-- **Generate.** Choose Instrumental or Vocal, describe the style, and lay out the song. **Generate** (or Ctrl+Enter in the style box) shows its progress and becomes the cancel button while a song runs. The latest four songs are below the form.
-- **Library.** Every song, with its waveform. The ⋮ menu loads a song's settings back into the form, downloads its MP3, FLAC or score, or deletes it.
+- **Generate.** Choose Instrumental or Vocal, describe the style, and lay out the song. **Generate** (or Ctrl+Enter in the style box) queues it; the **1×** beside it queues several [takes](#takes-the-queue-and-drafts) at once. Progress, time left and a **Stop** button (it asks for a second click) show over the waveform. While a song runs the button reads **Queue**, and the queue is listed under the form. The latest four songs are below it.
+- **Library.** Every song, in folders, with search, stars and tags. See [Library](#library).
+- **When a song is ready** with the studio in the background, a notification and a chime say so (the bell in the title bar turns either off), and the window title shows the time left while a song runs.
 - **Knobs.** Drag up or down (hold Shift for fine control) or scroll to change a value, double-click to reset it to its default where it has one, or type in the box beside it.
 
 The status bar shows the current job, and the pill in the title bar shows the GPU and its VRAM use.
+
+## Library
+
+- **Folders.** As in StableSFX Studio, the library is a folder on disk (`outputs\`) and your folders are real folders in it. The panel on the left shows **Library** with your folders under it, then Starred, Drafts and Unfiled (songs in no folder). **+** makes a folder, and `/` in a name puts a folder inside another. Drag songs onto a folder to move them there, onto Library to take them out of their folder, or onto Starred to star them. Drag a folder onto another to move it inside, or onto Library to bring it back to the top. Right-click a folder (or use its ⋯) to make a folder inside it, rename it, show it in Explorer or delete it. Deleting a folder that has songs asks whether to keep them (they move up a level) or delete them too (the folder goes to the Recycle Bin with them).
+- **Songs.** Search matches names, styles, lyrics, tags, keys and seeds; filter by Instrumental or Vocal, and sort by date, name or length. Click selects, Ctrl-click adds or removes one, Shift-click selects a range. Right-click (or ⋮) for everything you can do with a song or a selection.
+- **Details.** The panel on the right shows the selected song: rename it (click its name, or F2), star it, move it, tag it, play it, load its settings, queue **Another take**, export it, show it in Explorer, or drag it out as a WAV into Explorer, a DAW or Unity. Below are its style, lyrics, timeline, loudness and every setting it was made with.
+- **Use these settings** loads a song's style, lyrics and settings into the form with the seed back to **Random**, so Generate makes a new take; the toast offers its seed if you want the same song again (the menu also has **Use settings + seed**). **Another take** queues a song with the same settings and a new seed without touching the form, and saves it in the same folder.
+- **Export** writes converted copies: MP3 (128–320 kbps), FLAC (16/24-bit) or WAV (16/24-bit, 32-bit float), at 48 or 44.1 kHz, optionally normalized to −14, −16 or −23 LUFS or to a −1 dB peak (loudness targets never push peaks past −1 dB; you get a note if that stops one short). File names come from a pattern (`{name}`, `{n}`, `{seed}`, `{folder}`, `{date}`). Choose a folder and the studio writes there directly, and remembers it; otherwise files go to Downloads.
+- **Deleting** sends songs to the Recycle Bin, after a few seconds in which **Undo** brings them back.
+- **Keys:** ↑/↓ move, Space plays the selected song, F2 renames, Delete deletes, Ctrl+A selects all, Ctrl+F or `/` searches, Esc clears the selection.
+
+Moving a song moves its folder on disk, and folders you make, rename or move in Explorer show up in the studio (it rescans when its window gets focus). A song keeps its id (its folder's name) wherever it goes, so the studio's links and MCP resource links still work. A file Windows has open can't be moved, so the player lets go of the song it has loaded while that song moves and then carries on where it was; a song playing in another program has to stop first. **Another take** saves into the same folder as the song it comes from, and a draft's full-quality render takes the draft's place. Songs made before the library existed got a name from their style when the backend first started with it (takes of the same style are numbered: *Lofi piano*, *Lofi piano 2*, ...). The first version of the library kept folders inside the studio (`outputs\library.json`); the backend turns those into real folders on its next start.
+
+## Takes, the queue and drafts
+
+Songs run one at a time and wait in a queue: songs from the studio, from MCP clients, a draft's full-quality render, and Import from audio (which goes to the front, since you're waiting for its score). Generate while a song runs and the new one joins the queue; **Up next** under the form lists the waiting ones with their estimated time, and × takes one off.
+
+- **Takes.** The **1×** beside Generate sets how many songs one click queues (up to 8). With the seed on Random each take gets a new seed; with a locked seed they count up (seed, seed+1, ...).
+- **Time left** comes from how long recent songs took on this machine, stage by stage (`backend/eta.py`): writing the song tokens runs at about 54 per second (25 per second of music), synthesis grows with the flow steps and faster than the length, decoding takes about 0.04 s per second of music. While a stage runs its own progress takes over. For songs with lyrics the length is open until the tokens are written, so the time shown is the most it can take ("up to").
+- **Drafts.** Flow steps shape only the sound, not the song: the melody, arrangement and timing are all in the song tokens, which every song keeps (`semantic.npy`). On this machine synthesis is about half of a render at the default 32 steps. **Draft** renders with 12 steps, about a quarter faster for a 1–3 minute song (less for very short ones). When you keep one, **Render full quality** (Library) synthesizes its saved tokens again at the full steps, in about half the time of a new song, and the result takes the draft's place (name, folder, star, tags) while the draft goes to the Recycle Bin. On a soft piano test the 12-step draft and the 32-step render matched to within 0.1 dB in every frequency band, so try drafts on denser styles and listen before relying on them.
 
 ## Parameters
 
@@ -163,11 +184,13 @@ There are two ways to connect.
 
 `scripts\mcp_stdio.py` starts the backend if it isn't running and relays to `/mcp`. It keeps the backend alive while connected. Some MCP clients stop a stdio server's whole process tree when they disconnect. If yours does, a backend that the shim started stops with it, but a backend you started from the Start menu keeps running.
 
-The backend also stays up for 5 minutes after the last MCP request, and for as long as an MCP-started song is queued or generating. Songs requested over MCP queue behind any song already running from the studio page, and they show up in the studio's progress bar and library like any other song. The studio never plays them by itself, because playback is up to the app that asked for them.
+**Project folders.** A song requested over MCP is filed in the [library folder](#library) of the project the app is working on. The agent passes the project's name as `folder` (the tool's description asks it to), and it's matched loosely to your folders: the repo `christmas-defender-bot` finds **Christmas Defender**, as do `ChristmasDefender` and small typos, and a project with no folder yet gets a new one. Apps that share their workspace folders (MCP roots) get theirs used when they don't pass `folder`. Claude Code doesn't share them, but its model passes `folder` on its own; tested with Claude Code 2.1.341. Songs from apps that do neither go in no folder. The backend log says where each one went (`MCP song …: folder …`).
+
+The backend also stays up for 5 minutes after the last MCP request, and for as long as an MCP-started song is queued or generating. Songs requested over MCP join the studio's queue, in the order they were asked for, and they show up in the studio's progress bar and library like any other song. The studio never plays them by itself, because playback is up to the app that asked for them.
 
 | Tool | Purpose |
 |---|---|
-| `generate_song` | `style`, `lyrics`, `instrumental`, `max_seconds`, `seed`, `cot`, `key`, `timeline`, `temperature`, `cfg_scale`, `vocal_check`. Returns a job handle. With no style, MCP Apps hosts get a form instead. |
+| `generate_song` | `style`, `lyrics`, `instrumental`, `max_seconds`, `seed`, `cot`, `key`, `timeline`, `temperature`, `cfg_scale`, `vocal_check`, `folder`. Returns a job handle. With no style, MCP Apps hosts get a form instead. |
 | `job_status` | Status and 0–1 progress. Pass `waitMs` (up to 30000) to long-poll with progress notifications. |
 | `job_result` | Artifact descriptors and resource links once the job has `completed`. Pass `inline: true` to also embed the MP3. |
 | `job_cancel` | Stops a queued or running job. |
@@ -205,7 +228,9 @@ cd frontend; npm run dev
 
 Regenerate icons after editing `assets\icon.svg` with `npm run icons` in `frontend\`.
 
-The look is shared with StableSFX Studio: the same panels, keys, knobs and waveform painter, with an electric cyan accent. It is dark only. The theme and the timeline's section colors are in `frontend\src\index.css`. Tracks carry no peak data, so the browser decodes the audio to draw waveforms (`frontend\src\lib\peaks.ts`) and keeps each song card's envelope in `localStorage`.
+The look is shared with StableSFX Studio: the same panels, keys, knobs and waveform painter, with an electric cyan accent. It is dark only. The theme and the timeline's section colors are in `frontend\src\index.css`. The backend measures each song's waveform when it saves it (`backend/library.py`): `peaks.json` holds the envelope the song cards draw, and `waveform.f32` the player's columns, so nothing is decoded in the browser.
+
+Backend tests (no GPU) run with `.venv\Scripts\python.exe -m unittest discover tests`. To try changes against a scratch library, point `YUE2_OUTPUTS` at another folder (and `YUE2_PORT` at another port, if the studio is open).
 
 ## License
 

@@ -8,9 +8,8 @@ import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Slider } from "@/components/ui/slider"
 import { api, formatTime, type Job, type Track } from "@/lib/api"
-import { decodeChannels } from "@/lib/peaks"
 import { cn } from "@/lib/utils"
-import { COLUMN_WIDTH, columnsFromAudio, columnsFromPeaks, paintWave } from "@/lib/wave"
+import { COLUMN_WIDTH, columnsFromPeaks, columnsFromWaveform, paintWave, parseWaveform, type WaveformData } from "@/lib/wave"
 
 const TRANSPORT = "key-bright h-11"
 
@@ -20,19 +19,28 @@ export function Player({
   job,
   audio,
   onPlayingChange,
+  onStop,
+  waiting = 0,
+  suspended = false,
 }: {
   track: Track | null
   autoPlay: boolean
-  /** A running song: its progress shows over the waveform. */
+  /** A running song or full-quality render: its progress shows over the waveform. */
   job: Job | null
   audio: React.RefObject<HTMLAudioElement | null>
   onPlayingChange: (playing: boolean) => void
+  /** Stops the running job. */
+  onStop?: () => void
+  /** Jobs waiting in the queue behind it. */
+  waiting?: number
+  /** Let go of the song's file for a moment (App moves it on disk). */
+  suspended?: boolean
 }) {
   const view = useRef<HTMLDivElement>(null)
   const dull = useRef<HTMLCanvasElement>(null)
   const bright = useRef<HTMLCanvasElement>(null)
   const cursor = useRef<HTMLDivElement>(null)
-  const [channels, setChannels] = useState<Float32Array[] | null>(null)
+  const [wave, setWave] = useState<WaveformData | null>(null)
   const [meter, setMeter] = useState<MeterSource | null>(null)
   const [hover, setHover] = useState<number | null>(null)
   const [playing, setPlaying] = useState(false)
@@ -55,33 +63,41 @@ export function Player({
     if (audio.current) setMeter({ media: audio.current })
   }, [audio])
 
+  // Keyed on the audio, not the track object: a library refresh (a rename, another song saved) hands
+  // over a new object for the same song, and that must not restart or resume it.
+  const audioKey = track ? `${track.id}:${track.rev}` : null
+  const trackDuration = track?.duration ?? 0
   useEffect(() => {
     setTime(0)
-    setDuration(track?.duration ?? 0)
-    if (track && autoPlay) audio.current?.play().catch(() => {})
-  }, [audio, track, autoPlay])
+    setDuration(trackDuration)
+    if (audioKey && autoPlay) audio.current?.play().catch(() => {})
+  }, [audio, audioKey, autoPlay, trackDuration])
 
-  const trackId = track?.id
+  // The backend measures each song's waveform when it saves it (about 100 kB), so nothing is decoded here.
+  const waveUrl = track ? api.waveformUrl(track) : null
   useEffect(() => {
-    setChannels(null)
-    if (!trackId) return
+    setWave(null)
+    if (!waveUrl) return
     const abort = new AbortController()
-    decodeChannels(api.audioUrl(trackId), abort.signal).then(setChannels).catch(() => {})
+    fetch(waveUrl, { signal: abort.signal })
+      .then((res) => (res.ok ? res.arrayBuffer() : Promise.reject(new Error(res.statusText))))
+      .then((buffer) => setWave(parseWaveform(buffer)))
+      .catch(() => {})
     return () => abort.abort()
-  }, [trackId])
+  }, [waveUrl])
 
   // Fires once on observe too, and again whenever the window stretches the view.
   useEffect(() => {
     const observer = new ResizeObserver(() => {
       if (!dull.current || !bright.current || !dull.current.clientWidth) return
       const columns = Math.max(1, Math.round(dull.current.clientWidth / COLUMN_WIDTH))
-      const cols = channels ? columnsFromAudio(channels, columns) : columnsFromPeaks([], columns)
+      const cols = wave ? columnsFromWaveform(wave, columns) : columnsFromPeaks([], columns)
       paintWave(dull.current, cols, "dull")
       paintWave(bright.current, cols, "bright")
     })
     if (view.current) observer.observe(view.current)
     return () => observer.disconnect()
-  }, [channels])
+  }, [wave])
 
   // The bright copy of the wave shows up to the playhead; timeupdate alone would make it stutter.
   useEffect(() => {
@@ -136,7 +152,7 @@ export function Player({
     <div className="panel panel-dark flex h-[clamp(232px,32vh,340px)] shrink-0 flex-col gap-2 p-3">
       <audio
         ref={audio}
-        src={track ? api.audioUrl(track.id) : undefined}
+        src={track && !suspended ? api.audioUrl(track) : undefined}
         preload="metadata"
         onPlay={() => {
           setPlaying(true)
@@ -158,7 +174,16 @@ export function Player({
           <div className="flex h-5 min-w-0 items-baseline gap-3 text-[13px]">
             {track && (
               <>
-                <span className="min-w-0 truncate font-medium text-foreground/90 select-text" title={track.params.style}>
+                <span className="shrink-0 font-medium text-foreground/90 select-text">{track.name}</span>
+                {track.params.draft && (
+                  <span
+                    className="shrink-0 self-center rounded-sm bg-warning/15 px-1.5 text-[10px] font-semibold tracking-wider text-warning"
+                    title={`A draft (${track.params.ode_steps} flow steps). Render it at full quality from the Library.`}
+                  >
+                    DRAFT
+                  </span>
+                )}
+                <span className="min-w-0 truncate text-muted-foreground select-text" title={track.params.style}>
                   {track.params.style}
                 </span>
                 <span className="ml-auto shrink-0 text-xs text-muted-foreground max-lg:hidden">
@@ -204,8 +229,15 @@ export function Player({
           )}
           {job && (
             <div className="absolute inset-0 flex items-center justify-center p-4">
-              <div className="panel w-[460px] max-w-full px-4 py-3">
-                <JobProgress job={job} />
+              <div className="panel flex w-[480px] max-w-full flex-col gap-1.5 px-4 py-3">
+                <div className="flex items-baseline justify-between gap-3 text-xs text-muted-foreground">
+                  <span className="truncate">
+                    {job.kind === "finalize" ? "Full-quality render" : job.draft ? "Draft" : "Generating"}
+                    {job.label && <span className="text-foreground/85"> · {job.label}</span>}
+                  </span>
+                  {waiting > 0 && <span className="shrink-0">{waiting} more in the queue</span>}
+                </div>
+                <JobProgress job={job} onStop={onStop} />
               </div>
             </div>
           )}
@@ -276,12 +308,12 @@ export function Player({
           {track && (
             <DropdownMenuContent align="end" className="w-44">
               <DropdownMenuItem asChild>
-                <a href={api.mp3Url(track.id)} download>
+                <a href={api.mp3Url(track)} download>
                   MP3 <span className="ml-auto pl-4 text-xs text-muted-foreground">320 kbps</span>
                 </a>
               </DropdownMenuItem>
               <DropdownMenuItem asChild>
-                <a href={api.downloadUrl(track.id)} download>
+                <a href={api.downloadUrl(track)} download>
                   FLAC <span className="ml-auto pl-4 text-xs text-muted-foreground">lossless</span>
                 </a>
               </DropdownMenuItem>

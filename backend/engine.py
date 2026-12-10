@@ -9,6 +9,7 @@ Memory strategy on top of the stock pipeline:
 """
 from __future__ import annotations
 
+import collections
 import dataclasses
 import json
 import os
@@ -22,25 +23,30 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+import numpy as np
 import torch
 
 import yue2.pipeline as yue2_pipeline
-from yue2.pipeline import SemanticResult, SongResult, YuE2Pipeline
-from yue2.protocol import SongRequest
-from yue2.storage import MODEL_FILES, MODEL_LICENSES
+from yue2.pipeline import SemanticResult, SongResult, SymbolicPlan, YuE2Pipeline
+from yue2.protocol import GenerationConfig, SongRequest
+from yue2.storage import MODEL_FILES, MODEL_LICENSES, identity
 
+import eta
 import fitted
 import keys
+import library
 import timeline
 import transcribe
 import vocal_check
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ROOT / "models"
-OUTPUTS = ROOT / "outputs"
+OUTPUTS = Path(os.environ.get("YUE2_OUTPUTS") or ROOT / "outputs")  # the song library (another one for tests)
 FRAME_RATE = 25  # 48 kHz audio / 1920-sample VAE hop
 MAX_SECONDS = 360  # 9000 song tokens, the checkpoint's default ceiling
 VOCAL_RETRIES = 2  # extra renders of an instrumental when the vocal check hears singing
+DRAFT_STEPS = 12  # flow steps for a draft; synthesis is about half of a full-quality render
+MAX_TAKES = 8  # songs one Generate may queue
 REPOS = {"YuE2-3B": "m-a-p/YuE2-3B", "YuE2-Vae": "m-a-p/YuE2-Vae"}
 
 
@@ -261,25 +267,87 @@ class Job:
     audio_seconds: float = 0.0  # song tokens so far / 25
     error: str | None = None
     track: dict | None = None
-    started: float = dataclasses.field(default_factory=time.time)
+    created: float = dataclasses.field(default_factory=time.time)
+    started: float | None = None  # when it left the queue
+    finished_at: float | None = None
     cancel: bool = False
     part: str | None = None  # "Section 2 of 3: chorus" while rendering sections separately
     source: str = "studio"  # "studio" (this app's page) or "mcp" (another app, which decides playback)
-    kind: str = "song"  # "song", or "transcribe" for Import from audio (result holds the score)
+    # "song"; "transcribe" for Import from audio (result holds the score); "finalize" renders a draft's
+    # saved song tokens at full quality (target is the draft's id).
+    kind: str = "song"
     result: dict | None = None
+    folder: str = ""  # library folder the song is saved in
+    folder_name: str | None = None  # or a name to find it by when the song is saved (library.find_folder)
+    target: str | None = None
+    label: str = ""  # what the queue shows: the song's (future) name
+    audio_path: Path | None = None  # Import from audio: the uploaded recording
+    token_base: int = 0  # song tokens written before the current "Generating song" stage (timeline sections)
+    previous: str | None = None  # eta key of the stage before this one ("Loading model" runs twice per song)
+    stage_started: float = dataclasses.field(default_factory=time.time)
+    stage_seconds: dict = dataclasses.field(default_factory=dict)  # eta.ORDER key -> seconds, for estimates
+    estimate: float | None = None  # expected seconds for the whole job, when queued
     _stage: _Stage | None = None
 
-    def view(self):
+    # The pipeline reports each stage through LowVramPipeline._status(); stages it doesn't run
+    # (Saving, Import from audio's) are entered by hand.
+    def attach(self, stage):
+        self.enter(stage.label)
+        self._stage = stage
+
+    def enter(self, label):
+        self.close_stage()
+        self._stage = None
+        self.previous = eta.stage_key(self.stage) or self.previous
+        self.stage, self.stage_started = label, time.time()
+        self.completed, self.total, self.unit = 0, None, None
+
+    def close_stage(self):
+        key = eta.stage_key(self.stage)
+        if key == "load" and self.previous == "tokens":
+            key = "synth"  # the weights swapping to the synthesis half; result.json counts it there too
+        if key and self.started:
+            self.stage_seconds[key] = round(self.stage_seconds.get(key, 0.0) + time.time() - self.stage_started, 2)
+        self.stage_started = time.time()
+
+    @property
+    def stage_completed(self):
+        return self._stage.completed if self._stage is not None else self.completed
+
+    @property
+    def stage_total(self):
+        return self._stage.total if self._stage is not None else self.total
+
+    def view(self, estimator: eta.Estimator | None = None):
         stage = self._stage
         if stage is not None:
             self.stage, self.completed, self.total, self.unit = stage.label, stage.completed, stage.total, stage.unit
             if stage.label == "Generating song":
-                self.audio_seconds = stage.completed / FRAME_RATE
+                self.audio_seconds = (self.token_base + stage.completed) / FRAME_RATE
+        left = estimator.remaining(self) if estimator is not None else None
+        end = self.finished_at or time.time()
         return {"id": self.id, "state": self.state, "stage": self.stage, "completed": self.completed,
                 "total": self.total, "unit": self.unit, "audio_seconds": round(self.audio_seconds, 1),
-                "max_seconds": self.params["max_seconds"], "elapsed": round(time.time() - self.started, 1),
+                "max_seconds": self.params["max_seconds"],
+                "elapsed": round(end - self.started, 1) if self.started else 0.0,
                 "error": self.error, "track": self.track, "part": self.part, "source": self.source,
-                "kind": self.kind, "result": self.result}
+                "kind": self.kind, "result": self.result, "eta": left[0] if left else None,
+                "eta_upper": bool(left and left[1]), "estimate": self.estimate,
+                "draft": bool(self.params.get("draft")), "target": self.target, "label": self.label,
+                "folder": self.folder_name or self.folder or None}
+
+    def brief(self):
+        """What the queue and the list of finished jobs show."""
+        p = self.params
+        track = self.track or {}
+        return {"id": self.id, "state": self.state, "kind": self.kind, "source": self.source, "label": self.label,
+                "instrumental": bool(p.get("instrumental")), "max_seconds": p.get("max_seconds"),
+                "draft": bool(p.get("draft")), "seed": p.get("seed"), "estimate": self.estimate,
+                "error": self.error, "target": self.target, "ran": self.started is not None,
+                "folder": self.folder_name or self.folder or None,
+                "track": {"id": track["id"], "name": track.get("name"), "duration": track.get("duration")}
+                if track else None,
+                "result": self.result if self.kind == "transcribe" else None}
 
 
 def _float(params, key, default, lo, hi):
@@ -311,6 +379,9 @@ def normalize_params(raw):
     if abc and cot == "off":
         raise ValueError("A custom score needs planning mode Full or Melody")
     cfg = raw.get("cfg_scale")
+    # A draft renders with DRAFT_STEPS; the steps asked for are kept for its full-quality render.
+    draft = bool(raw.get("draft"))
+    steps = int(_float(raw, "final_steps" if draft and raw.get("final_steps") else "ode_steps", 32, 4, 64))
     key = keys.parse_key(raw.get("key"))
     if key and abc:
         raise ValueError("A custom score sets its own key on its K: line; set Key to Auto or edit the score")
@@ -336,7 +407,9 @@ def normalize_params(raw):
         "top_p": _float(raw, "top_p", 0.95, 0.05, 1.0),
         "top_k": int(_float(raw, "top_k", 100, 1, 1000)),
         "repetition_penalty": _float(raw, "repetition_penalty", 1.2, 0.8, 2.0),
-        "ode_steps": int(_float(raw, "ode_steps", 32, 4, 64)),
+        "ode_steps": min(DRAFT_STEPS, steps) if draft else steps,
+        "draft": draft,
+        **({"final_steps": steps} if draft else {}),
     }
 
 
@@ -345,14 +418,26 @@ class Engine:
         self.pipe: LowVramPipeline | None = None
         self.status = "starting"  # starting | downloading | loading | ready | error
         self.status_detail = ""
-        self.job: Job | None = None
-        self.lock = threading.Lock()
+        self.attention = "auto"
+        self.job: Job | None = None  # the job running now, else the last one that ran
+        self.queue: list[Job] = []  # waiting, in the order they will run
+        self.finished: collections.deque[Job] = collections.deque(maxlen=20)  # newest last; the page reacts to each once
+        self.lock = threading.Condition()  # guards job/queue/finished; the queue worker waits on it
         self.last_peak_gib: float | None = None
         OUTPUTS.mkdir(parents=True, exist_ok=True)
+        self.library = library.Library(OUTPUTS)
+        self.estimator = eta.Estimator()
 
     # Startup ---------------------------------------------------------------
     def start(self):
         threading.Thread(target=self._boot, name="yue2-boot", daemon=True).start()
+        threading.Thread(target=self._work, name="yue2-queue", daemon=True).start()
+        threading.Thread(target=self._prepare_library, name="library", daemon=True).start()
+
+    def _set_status(self, status, detail=""):
+        with self.lock:
+            self.status, self.status_detail = status, detail
+            self.lock.notify_all()
 
     def _boot(self):
         try:
@@ -364,17 +449,23 @@ class Engine:
                 _patch_gqa_attention()
             print(f"Decode attention backend: {self.attention}", flush=True)
             if not models_present():
-                self.status, self.status_detail = "downloading", "Downloading YuE2 weights (~7.8 GB)"
+                self._set_status("downloading", "Downloading YuE2 weights (~7.8 GB)")
                 download_models()
-            self.status, self.status_detail = "loading", "Verifying and loading weights"
+            self._set_status("loading", "Verifying and loading weights")
+            started = time.perf_counter()
             pipe = LowVramPipeline(model_dir("YuE2-3B"), model_dir("YuE2-Vae"), device="cuda",
                                    memory_budget_gib=12, offload_ar=True, progress=True)
             pipe.load_weights_to_ram()
             self.pipe = pipe
-            self.status, self.status_detail = "ready", ""
+            print(f"Weights loaded in {time.perf_counter() - started:.1f} s", flush=True)
+            self._set_status("ready")
         except Exception as exc:  # surfaced in the UI
             traceback.print_exc()
-            self.status, self.status_detail = "error", f"{type(exc).__name__}: {exc}"
+            self._set_status("error", f"{type(exc).__name__}: {exc}")
+
+    def _prepare_library(self):
+        self.estimator = eta.Estimator.from_history(self.library.song_dirs())
+        self.library.backfill()
 
     # Status ----------------------------------------------------------------
     def gpu(self):
@@ -386,51 +477,185 @@ class Engine:
                 "used_gib": round((total - free) / 2**30, 1), "last_peak_gib": self.last_peak_gib}
 
     def snapshot(self):
-        return {"status": self.status, "detail": self.status_detail, "gpu": self.gpu(),
-                "job": self.job.view() if self.job else None, "audio_import": transcribe.installed()}
-
-    # Generation ------------------------------------------------------------
-    def submit(self, raw):
-        return self.start_job(raw).view()
-
-    def busy(self):
-        return bool(self.job and self.job.state in {"queued", "running"})
-
-    def start_job(self, raw, source="studio") -> Job:
-        if self.status != "ready":
-            raise RuntimeError("Model is not ready yet")
-        params = normalize_params(raw)
         with self.lock:
-            self._claim_slot()
-            job = self.job = Job(id=uuid.uuid4().hex[:12], params=params, source=source)
-        threading.Thread(target=self._run, args=(job,), name="yue2-job", daemon=True).start()
-        return job
+            job, queue, recent = self.job, list(self.queue), list(self.finished)
+        current = job.view(self.estimator) if job else None
+        left = current["eta"] if job is not None and job.state == "running" else 0.0
+        waiting = [j.estimate for j in queue]
+        return {"status": self.status, "detail": self.status_detail, "gpu": self.gpu(), "job": current,
+                "queue": [j.brief() for j in queue], "recent": [j.brief() for j in recent],
+                # Time until the queue is empty: the running job's time left plus every waiting one's estimate.
+                "queue_eta": None if left is None or None in waiting else round(left + sum(waiting), 1),
+                "library_version": self.library.version, "audio_import": transcribe.installed()}
 
-    def _claim_slot(self):
-        """One job at a time: a song and a transcription never share the GPU."""
-        if self.busy():
-            raise RuntimeError("Wait for the audio import to finish" if self.job.kind == "transcribe"
-                               else "A song is already generating")
+    # The queue -------------------------------------------------------------
+    # One job runs at a time (a song, a draft's full-quality render, or an Import from audio), so they
+    # never share the GPU. Songs from the studio page and from MCP clients wait in one queue, in order.
+    def busy(self):
+        return bool(self.job and self.job.state == "running")
+
+    def active(self):
+        """A job is running or waiting: the backend stays up for it."""
+        with self.lock:
+            return self.busy() or bool(self.queue)
+
+    def position(self, job) -> int:
+        """How many jobs run before `job`, the running one included."""
+        with self.lock:
+            return (self.queue.index(job) if job in self.queue else 0) + (1 if self.busy() else 0)
+
+    def _add(self, jobs, front=False):
+        with self.lock:
+            for job in jobs:
+                job.estimate = 30.0 if job.kind == "transcribe" else self.estimator.total(job.params, job.kind)
+            if front:
+                self.queue[0:0] = jobs
+            else:
+                self.queue.extend(jobs)
+            self.lock.notify_all()
+        return jobs
+
+    def enqueue(self, raw, *, source="studio", takes=1, folder="", folder_name=None) -> list[Job]:
+        """Queues `takes` songs with these settings. A locked seed counts up (seed, seed+1, ...); a
+        random seed is new for every take. They're saved in `folder`, or in the folder `folder_name`
+        means once they're done (matched loosely; see library.find_folder)."""
+        if self.status == "error":
+            raise RuntimeError(f"YuE2 isn't available: {self.status_detail}")
+        takes = int(takes or 1)
+        if not 1 <= takes <= MAX_TAKES:
+            raise ValueError(f"takes must be between 1 and {MAX_TAKES}")
+        first = normalize_params(raw)
+        locked = raw.get("seed") not in (None, "", -1)
+        params = [first] + [{**first, "seed": (first["seed"] + i) % 2**31 if locked else random.randrange(0, 2**31)}
+                            for i in range(1, takes)]
+        label, folder = library.default_name(first["style"]), library.clean_folder(folder)
+        return self._add([Job(id=uuid.uuid4().hex[:12], params=p, source=source, folder=folder, label=label,
+                              folder_name=(folder_name or "").strip() or None) for p in params])
+
+    def submit(self, raw, takes=1, folder=""):
+        return [job.view(self.estimator) for job in self.enqueue(raw, takes=takes, folder=folder)]
+
+    def another_take(self, track_id) -> Job:
+        """A saved song's settings with a new seed, saved to the same folder."""
+        meta = self.library.read_meta(track_id)
+        folder = self.library.folder_of(self.library.track_dir(track_id))
+        return self.enqueue({**meta["params"], "seed": None}, folder=folder)[0]
+
+    def finalize(self, track_id) -> Job:
+        """Queues a draft's full-quality render: its saved song tokens through the full flow steps."""
+        meta = self.library.read_meta(track_id)
+        p = meta["params"]
+        if not p.get("draft"):
+            raise ValueError("This song is already at full quality")
+        with self.lock:
+            pending = ([self.job] if self.busy() else []) + self.queue
+            if any(j.kind == "finalize" and j.target == track_id for j in pending):
+                raise RuntimeError("This draft is already queued for its full-quality render")
+        params = {**p, "ode_steps": p.get("final_steps") or 32, "duration": meta.get("duration")}
+        job = Job(id=uuid.uuid4().hex[:12], params=params, kind="finalize", target=track_id,
+                  label=meta.get("name") or library.default_name(p.get("style", "")))
+        return self._add([job])[0]
 
     def start_transcription(self, audio: Path, name: str) -> Job:
-        """Import from audio: transcribe `audio` (saved in its imports/ folder) to a melody score.
-        Doesn't need YuE2 loaded; YuE2's weights sit in system RAM between songs."""
+        """Import from audio: transcribe `audio` (saved in its imports/ folder) to a melody score. It goes
+        to the front of the queue; it doesn't need YuE2, whose weights sit in system RAM meanwhile."""
         with self.lock:
-            self._claim_slot()
-            job = self.job = Job(id=uuid.uuid4().hex[:12], params={"max_seconds": MAX_SECONDS, "name": name},
-                                 kind="transcribe", stage="Starting SheetSage2")
-        threading.Thread(target=self._transcribe, args=(job, audio), name="sheetsage2-job", daemon=True).start()
-        return job
+            if any(j.kind == "transcribe" for j in self.queue) or (self.busy() and self.job.kind == "transcribe"):
+                raise RuntimeError("Wait for the audio import that's already running")
+        job = Job(id=uuid.uuid4().hex[:12], params={"max_seconds": MAX_SECONDS, "name": name}, kind="transcribe",
+                  audio_path=audio, label=name)
+        return self._add([job], front=True)[0]
 
-    def cancel(self):
-        if self.job and self.job.state in {"queued", "running"}:
-            self.job.cancel = True
+    def cancel(self, job_id=None) -> bool:
+        """Stops the running job (or the job with this id), or takes a waiting one off the queue."""
+        with self.lock:
+            if job_id is None or (self.job is not None and self.job.id == job_id):
+                if self.busy():
+                    self.job.cancel = True
+                    return True
+                return False
+            for job in self.queue:
+                if job.id == job_id:
+                    self._drop(job)
+                    return True
+        return False
+
+    def clear_queue(self) -> int:
+        with self.lock:
+            waiting = list(self.queue)
+            for job in waiting:
+                self._drop(job)
+        return len(waiting)
+
+    def _drop(self, job, error=None):  # lock held
+        self.queue.remove(job)
+        job.cancel = True
+        job.state, job.stage, job.error = ("error", "Failed", error) if error else ("cancelled", "Cancelled", None)
+        job.finished_at = time.time()
+        if job.kind == "transcribe" and job.audio_path is not None:  # never keep an import's recording
+            shutil.rmtree(job.audio_path.parent, ignore_errors=True)
+        self.finished.append(job)
+        self.lock.notify_all()
+
+    def _next(self):
+        """The first waiting job that can run now (lock held). Songs wait for the model; an import doesn't."""
+        for job in list(self.queue):
+            if job.kind == "transcribe" or self.status == "ready":
+                return job
+            if self.status == "error":
+                self._drop(job, error=f"YuE2 isn't available: {self.status_detail}")
+        return None
+
+    def _work(self):
+        while True:
+            with self.lock:
+                job = self._next()
+                while job is None:
+                    self.lock.wait(1.0)
+                    job = self._next()
+                self.queue.remove(job)
+                self.job = job
+                job.state, job.started = "running", time.time()
+                job.enter("Starting SheetSage2" if job.kind == "transcribe" else "Starting")
+            try:
+                {"transcribe": self._transcribe, "finalize": self._finalize}.get(job.kind, self._run)(job)
+            except Exception as exc:  # the runners report their own errors; this is the backstop
+                self._fail(job, exc)
+            with self.lock:
+                job.close_stage()
+                job.finished_at = time.time()
+                self.finished.append(job)
+                self.lock.notify_all()
+
+    # Generation ------------------------------------------------------------
+    def _fail(self, job, exc):
+        traceback.print_exc()
+        job.enter("Failed")
+        job.state = "error"
+        if isinstance(exc, torch.OutOfMemoryError):
+            job.error = "Ran out of GPU memory. Try a shorter length or close other GPU apps."
+        elif isinstance(exc, torch.AcceleratorError):  # CUDA context is unusable from here on
+            job.error = f"GPU error: {exc}".splitlines()[0]
+            self._set_status("error", "GPU error. Close and relaunch YuE2 Studio.")
+        else:
+            job.error = f"{type(exc).__name__}: {exc}"
+
+    def _release(self, pipe, base_config):
+        pipe.generation_config = base_config
+        pipe.stage_listener = None
+        self.last_peak_gib = round(torch.cuda.max_memory_reserved() / 2**30, 2)
+        # Weights go back to system RAM so idle VRAM is near zero.
+        try:
+            if pipe._model is not None:
+                pipe._model.to("cpu")
+            torch.cuda.empty_cache()
+        except Exception:
+            traceback.print_exc()
 
     def _run(self, job: Job):
         pipe = self.pipe
         p = job.params
-        job.state = "running"
-        pipe.stage_listener = lambda stage: setattr(job, "_stage", stage)
+        pipe.stage_listener = job.attach
         base_config = pipe.generation_config
         pipe.generation_config = dataclasses.replace(base_config, ode_steps=p["ode_steps"])
         max_tokens = p["max_seconds"] * FRAME_RATE
@@ -451,35 +676,17 @@ class Engine:
                 song = pipe(style=p["style"], lyrics=p["lyrics"], cot=p["cot"], seed=p["seed"],
                             abc=abc, cfg_scale=p["cfg_scale"], semantic_sampling=semantic,
                             cancelled=lambda: job.cancel)
-            job._stage = None
-            job.stage = "Saving"
+            job.enter("Saving")
             job.track = self._save(job, song, extra)
-            job.state, job.stage = "done", "Done"
+            job.enter("Done")
+            job.state = "done"
         except InterruptedError:
-            job._stage = None
-            job.state, job.stage = "cancelled", "Cancelled"
+            job.enter("Cancelled")
+            job.state = "cancelled"
         except Exception as exc:
-            traceback.print_exc()
-            job._stage = None
-            job.state, job.stage = "error", "Failed"
-            if isinstance(exc, torch.OutOfMemoryError):
-                job.error = "Ran out of GPU memory. Try a shorter max length or close other GPU apps."
-            elif isinstance(exc, torch.AcceleratorError):  # CUDA context is unusable from here on
-                job.error = f"GPU error: {exc}".splitlines()[0]
-                self.status, self.status_detail = "error", "GPU error. Close and relaunch YuE2 Studio."
-            else:
-                job.error = f"{type(exc).__name__}: {exc}"
+            self._fail(job, exc)
         finally:
-            pipe.generation_config = base_config
-            pipe.stage_listener = None
-            self.last_peak_gib = round(torch.cuda.max_memory_reserved() / 2**30, 2)
-            # Weights go back to system RAM so idle VRAM is near zero.
-            try:
-                if pipe._model is not None:
-                    pipe._model.to("cpu")
-                torch.cuda.empty_cache()
-            except Exception:
-                traceback.print_exc()
+            self._release(pipe, base_config)
 
     def _instrumental(self, job, pipe, p, semantic):
         """Strict-length instrumental: fitted score plan, vocal line moved to the instrument voice."""
@@ -521,6 +728,7 @@ class Engine:
 
             def whole(attempt, first):  # a single-pass render always starts over, with a new seed
                 job.part = f"Vocal retry {attempt} of {VOCAL_RETRIES}" if attempt else None
+                job.token_base = 0
                 return pipe(style=style, lyrics=fitted.lyric_tags(render), cot="full" if has_chords else "melody",
                             seed=p["seed"] + 1000 * attempt, abc=render, cfg_scale=p["cfg_scale"],
                             semantic_sampling=semantic, cancelled=cancelled), None
@@ -543,11 +751,13 @@ class Engine:
                               seed=p["seed"], abc=render, cfg_scale=p["cfg_scale"])
         plan = pipe.plan(request=request)
         previous = {"tokens": None, "report": []}
+        starts = _section_token_starts(layout)
 
         def sections(attempt, first):  # (re)write the tokens from section `first` on, then render all
             retry = f"Vocal retry {attempt} of {VOCAL_RETRIES}" if attempt else ""
 
             def on_section(index, label):
+                job.token_base = starts[index]  # so progress and time left count the whole song
                 job.part = (f"{retry} · " if retry else "") + f"Section {index + 1} of {len(layout.sections)}: {label}"
 
             tokens, report = timeline.chain_song_tokens(
@@ -619,25 +829,124 @@ class Engine:
         return vocal_check.span_scores(rows, [(start, end) for _, start, end in spans])
 
 
+    def _song_folder(self, job) -> str:
+        """Where a finished song goes. A folder asked for by name is looked up now rather than when the
+        song was queued, in case folders were renamed or moved meanwhile."""
+        if job.folder_name:
+            try:
+                return self.library.find_folder(job.folder_name)[0]
+            except Exception:  # never lose a song over its folder: the library itself
+                traceback.print_exc()
+                return ""
+        return job.folder
+
     def _save(self, job, song, extra):
-        directory = OUTPUTS / f"{datetime.now():%Y%m%d-%H%M%S}-{job.id[:6]}"
+        # Written under a hidden name and renamed into place once complete (see library.new_song).
+        directory, final = self.library.new_song(f"{datetime.now():%Y%m%d-%H%M%S}-{job.id[:6]}", self._song_folder(job))
         song.save_artifacts(directory)
         if extra.get("raw_score"):
             (directory / "score-planned.abc").write_text(extra["raw_score"], encoding="utf-8")
+        self._analyze(directory, song)
         p = job.params
-        meta = {"id": directory.name, "created": datetime.now(timezone.utc).isoformat(),
+        meta = {"id": final.name, "created": datetime.now(timezone.utc).isoformat(),
+                **self.library.song_fields(p["style"]),
                 "duration": round(len(song.audio) / song.sample_rate, 2),
                 "truncated": bool(song.truncated["semantic"]),
-                "seconds_taken": round(song.timing["e2e_seconds"], 1),
-                "has_score": song.abc is not None, "params": p,
+                "seconds_taken": round(time.time() - job.started, 1),  # wall clock, every vocal retry included
+                "has_score": song.abc is not None, "params": p, "source": job.source,
                 "plan": extra.get("plan"), "fit": extra.get("fit"), "sections": extra.get("sections"),
-                "vocal_check": extra.get("vocal_check")}
-        (directory / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-        return meta
+                "vocal_check": extra.get("vocal_check"),
+                "stage_seconds": {**job.stage_seconds, "save": round(time.time() - job.stage_started, 2)}}
+        library.write_json(directory / "meta.json", meta)
+        self.library.finish_song(directory, final)
+        self.estimator.learn(self.library.song_dirs())
+        return {**meta, "folder": self.library.folder_of(final)}  # where it went, for the MCP result
+
+    @staticmethod
+    def _analyze(directory, song):
+        try:
+            library.analyze(directory, song.audio, song.sample_rate)
+        except Exception:  # the waveform is drawn again on demand; never lose a song over it
+            traceback.print_exc()
+
+    # Drafts ----------------------------------------------------------------
+    def _finalize(self, job: Job):
+        """A draft at full quality. Flow steps only shape the audio, not the song tokens, so its saved
+        tokens are synthesized again with the full steps and decoded, then finished like the draft
+        was. The result is saved as a new song that takes the draft's place (name, folder, star,
+        tags, date) and the draft goes to the Recycle Bin."""
+        pipe = self.pipe
+        steps = job.params["ode_steps"]
+        pipe.stage_listener = job.attach
+        base_config = pipe.generation_config
+        pipe.generation_config = dataclasses.replace(base_config, ode_steps=steps)
+        torch.cuda.reset_peak_memory_stats()
+        try:
+            source = self.library.track_dir(job.target)
+            meta = json.loads((source / "meta.json").read_text(encoding="utf-8"))
+            truncated = bool(json.loads((source / "result.json").read_text(encoding="utf-8"))["truncated"]["semantic"])
+            plan = SymbolicPlan.load(source)
+            semantic = SemanticResult(plan, [int(t) for t in np.load(source / "semantic.npy")], {}, truncated)
+            start = time.perf_counter()
+            latents = pipe.synthesize(semantic, cancelled=lambda: job.cancel)
+            if job.cancel:
+                raise InterruptedError("Cancelled before VAE")
+            nar_seconds = time.perf_counter() - start
+            audio = pipe.decode(latents)
+            p = meta["params"]
+            if p.get("instrumental"):  # as _instrumental() finished the draft
+                layout = timeline.Timeline.parse(p["timeline"]) if p.get("timeline") else None
+                if layout:
+                    audio = timeline.silence_audio(audio, 48000, layout)
+                audio = fitted.exact_length(audio, 48000, p["max_seconds"], truncated)
+            config = json.loads((source / "config.json").read_text(encoding="utf-8"))
+            config.setdefault("generation", {})["ode_steps"] = steps
+            overrides = config.setdefault("overrides", {})
+            overrides.pop("ode_steps", None)
+            if steps != GenerationConfig().ode_steps:
+                overrides["ode_steps"] = steps
+            timing = {"nar_seconds": nar_seconds, "vae_seconds": time.perf_counter() - start - nar_seconds,
+                      "e2e_seconds": time.perf_counter() - start}
+            song = SongResult(audio, 48000, semantic, latents, config, pipe.weights, timing,
+                              identity({"request": plan.request.to_dict(), "config": config, "weights": pipe.weights}))
+            job.enter("Saving")
+            job.track = self._save_final(job, source, meta, song, steps)
+            job.enter("Done")
+            job.state = "done"
+        except InterruptedError:
+            job.enter("Cancelled")
+            job.state = "cancelled"
+        except Exception as exc:
+            self._fail(job, exc)
+        finally:
+            self._release(pipe, base_config)
+
+    def _save_final(self, job, source: Path, meta: dict, song, steps: int) -> dict:
+        # Next to the draft, wherever it is now.
+        name = f"{datetime.now():%Y%m%d-%H%M%S}-{job.id[:6]}"
+        directory, final = self.library.new_song(name, self.library.folder_of(source))
+        song.save_artifacts(directory)
+        if (source / "score-planned.abc").is_file():
+            shutil.copy2(source / "score-planned.abc", directory / "score-planned.abc")
+        self._analyze(directory, song)
+        params = {key: value for key, value in meta["params"].items() if key != "final_steps"}
+        done = {**meta, "id": final.name, "params": {**params, "ode_steps": steps, "draft": False},
+                "duration": round(len(song.audio) / song.sample_rate, 2),
+                "finalize": {"from": source.name, "draft_steps": meta["params"].get("ode_steps"), "steps": steps,
+                             "seconds": round(time.time() - job.started, 1)}}
+        done.pop("folder", None)  # the first library's in-app folder field; the song's place on disk says it now
+        library.write_json(directory / "meta.json", done)
+        self.library.finish_song(directory, final)
+        try:
+            library.retry(lambda: library.recycle(source), attempts=4)
+        except OSError:  # a file in it is open (playing?): hide the draft now, recycle it on the next start
+            library.write_json(source / "meta.json", {**meta, "superseded_by": final.name})
+        self.library.bump()
+        return done
 
     # Import from audio -------------------------------------------------------
-    def _transcribe(self, job: Job, audio: Path):
-        job.state = "running"
+    def _transcribe(self, job: Job):
+        audio = job.audio_path
 
         def progress(event):
             stage = event["stage"]
@@ -672,22 +981,30 @@ class Engine:
 
     # Library ---------------------------------------------------------------
     def tracks(self):
-        items = []
-        for meta in OUTPUTS.glob("*/meta.json"):
-            try:
-                items.append(json.loads(meta.read_text(encoding="utf-8")))
-            except (OSError, ValueError):
-                continue
-        return sorted(items, key=lambda m: m["created"], reverse=True)
+        return self.library.items()
 
     def track_dir(self, track_id):
-        directory = (OUTPUTS / track_id).resolve()
-        if directory.parent != OUTPUTS.resolve() or not (directory / "meta.json").exists():
-            raise FileNotFoundError(track_id)
-        return directory
+        return self.library.track_dir(track_id)
 
-    def delete(self, track_id):
-        shutil.rmtree(self.track_dir(track_id))
+    def delete(self, track_ids) -> list[str]:
+        """Sends songs to the Recycle Bin; returns the ids that went."""
+        with self.lock:
+            pending = ([self.job] if self.busy() else []) + self.queue
+            rendering = {j.target for j in pending if j.kind == "finalize"}
+        if rendering & set(track_ids):
+            raise RuntimeError("A draft you're deleting is queued for its full-quality render. "
+                               "Take it off the queue first.")
+        return self.library.delete(track_ids)
+
+
+def _section_token_starts(layout) -> list[int]:
+    """Song tokens before each timeline section, on the grid chain_song_tokens writes them on."""
+    seconds_per_bar = layout.bar_quarters * 60 / layout.bpm
+    starts, bar = [], 0
+    for _, count in layout.sections:
+        starts.append(int(round(bar * seconds_per_bar * FRAME_RATE)))
+        bar += count
+    return starts
 
 
 _mp3_lock = threading.Lock()
